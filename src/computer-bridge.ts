@@ -12,14 +12,33 @@ export class ComputerBridge {
 	private nextId = 0;
 	private ended = false;
 	private eliciting = 0;
+	private exited: Promise<void>;
+	private closing: Promise<void> | undefined;
+	private readonly onProcessExit: () => void;
 	private onElicitation: (request: Elicitation) => Promise<ElicitationReply>;
 	private constructor(command: string, args: string[], env: NodeJS.ProcessEnv, onElicitation: (request: Elicitation) => Promise<ElicitationReply>) {
 		this.onElicitation = onElicitation;
-		this.child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+		this.onProcessExit = () => this.signal("SIGTERM");
+		this.child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
+		process.once("exit", this.onProcessExit);
+		this.exited = new Promise<void>((resolve) => {
+			let done = false;
+			const finish = () => {
+				if (done) return;
+				done = true;
+				process.off("exit", this.onProcessExit);
+				resolve();
+			};
+			this.child.once("close", finish);
+			this.child.once("error", finish);
+		});
 		this.child.stderr.resume();
 		this.child.stdin.on("error", () => {});
 		this.child.on("error", () => this.fail("Computer Use runtime could not start."));
-		this.child.on("exit", () => this.fail("Computer Use runtime disconnected. An in-flight UI action may have completed; inspect the app before retrying."));
+		this.child.on("exit", () => {
+			process.off("exit", this.onProcessExit);
+			this.fail("Computer Use runtime disconnected. An in-flight UI action may have completed; inspect the app before retrying.");
+		});
 		createInterface({ input: this.child.stdout }).on("line", (line) => {
 			let message: any;
 			try { message = JSON.parse(line); } catch { return; }
@@ -74,14 +93,32 @@ export class ComputerBridge {
 		for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); }
 		this.pending.clear();
 	}
-	async close() {
+	close(): Promise<void> {
+		this.closing ??= this.stop();
+		return this.closing;
+	}
+	private signal(sig: NodeJS.Signals) {
+		if (process.platform !== "win32" && this.child.pid) {
+			try { process.kill(-this.child.pid, sig); return; } catch {}
+		}
+		this.child.kill(sig);
+	}
+	private async stop() {
 		this.fail("Computer Use stopped. Check the app before retrying any interrupted UI action.");
-		if (this.child.exitCode !== null || this.child.signalCode !== null) return;
-		await new Promise<void>((resolve) => {
-			const term = setTimeout(() => this.child.kill("SIGTERM"), 300);
-			const kill = setTimeout(() => this.child.kill("SIGKILL"), 2000);
-			this.child.once("close", () => { clearTimeout(term); clearTimeout(kill); resolve(); });
-			this.child.stdin.end();
-		});
+		if (this.child.exitCode !== null || this.child.signalCode !== null) {
+			process.off("exit", this.onProcessExit);
+			return;
+		}
+		const term = setTimeout(() => this.signal("SIGTERM"), 300);
+		const kill = setTimeout(() => this.signal("SIGKILL"), 2000);
+		term.unref();
+		kill.unref();
+		this.child.stdin.end();
+		try {
+			await this.exited;
+		} finally {
+			clearTimeout(term);
+			clearTimeout(kill);
+		}
 	}
 }
