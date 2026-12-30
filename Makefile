@@ -24,4 +24,7 @@ test-web-search-live:
 test-computer-use:
 	node --test integration/computer-use.test.ts
 
-.PHONY: test-computer-use
+test-process-cleanup:
+	node --test --test-concurrency=1 integration/process-cleanup.test.ts
+
+.PHONY: test-computer-use test-process-cleanup

@@ -97,6 +97,7 @@ type McpServerStatus = { name: string; tools: Record<string, RawTool>; toolsErro
 export class CodexConnectors {
 	private readonly options: CodexConnectorsOptions;
 	private session: Promise<Session> | undefined = undefined;
+	private startAbort: AbortController | undefined = undefined;
 	private closed = false;
 	private writeOutcomeUnknown = false;
 
@@ -162,6 +163,9 @@ export class CodexConnectors {
 	private async stop(): Promise<void> {
 		const session = this.session;
 		this.session = undefined;
+		const abort = this.startAbort;
+		this.startAbort = undefined;
+		abort?.abort();
 		if (!session) return;
 		try {
 			const ready = await session;
@@ -175,29 +179,40 @@ export class CodexConnectors {
 
 	private async ready(): Promise<Session> {
 		if (this.closed) throw new Error("Codex connectors are closed");
-		this.session ??= this.start();
+		if (!this.session) {
+			const abort = new AbortController();
+			this.startAbort = abort;
+			this.session = this.start(abort.signal);
+		}
 		const current = this.session;
 		let session: Session;
 		try {
 			session = await current;
 		} catch (error) {
 			// A failed start must not poison later calls.
-			if (this.session === current) this.session = undefined;
+			if (this.session === current) {
+				this.session = undefined;
+				this.startAbort = undefined;
+			}
 			throw error;
 		}
 		if (session.client.isAlive) return session;
 		// The app-server died (crash, sleep, update): start a fresh one.
 		if (session.workspace) rmSync(session.workspace, { recursive: true, force: true });
-		if (this.session === current) this.session = undefined;
+		if (this.session === current) {
+			this.session = undefined;
+			this.startAbort = undefined;
+		}
 		return this.ready();
 	}
 
-	private async start(): Promise<Session> {
+	private async start(signal: AbortSignal): Promise<Session> {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-codex-connectors-"));
 		const client = await AppServerClient.start({
 			command: this.options.command ?? process.env.PI_CODEX_CONNECTORS_CODEX ?? "codex",
 			env: this.options.env,
 			cwd: workspace,
+			signal,
 			onServerRequest: (method, params) => this.answerServerRequest(method, params),
 		}).catch((error) => { rmSync(workspace, { recursive: true, force: true }); throw error; });
 		try {
@@ -205,7 +220,7 @@ export class CodexConnectors {
 			const config = await client.request<{ config: { mcp_servers?: Record<string, unknown> | null } }>(
 				"config/read",
 				{ cwd: workspace },
-				{ timeoutMs },
+				{ timeoutMs, signal },
 			);
 			const threadConfig: Record<string, unknown> = {
 				"features.apps": true,
@@ -223,18 +238,19 @@ export class CodexConnectors {
 			const thread = await client.request<{ thread: { id: string } }>(
 				"thread/start",
 				{ cwd: workspace, ephemeral: true, approvalPolicy: "never", sandbox: "read-only", config: threadConfig },
-				{ timeoutMs },
+				{ timeoutMs, signal },
 			);
 			const threadId = thread.thread.id;
 			const installed = await client.request<{ apps: InstalledApp[] }>(
 				"app/installed",
 				{ threadId },
-				{ timeoutMs },
+				{ timeoutMs, signal },
 			);
 			const allowed = process.env.PI_CODEX_CONNECTORS_ALLOW?.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean);
 			const apps = installed.apps.filter((app) => app.enabled && app.callable &&
 				(allowed === undefined || allowed.includes(app.id.toLowerCase()) || allowed.includes((app.runtimeName ?? "").toLowerCase())));
-			const rawTools = await this.listAppTools(client, threadId, timeoutMs);
+			const rawTools = await this.listAppTools(client, threadId, timeoutMs, signal);
+			if (signal.aborted) throw new Error("Codex app-server startup was aborted");
 			return { ...buildSession(client, threadId, apps, rawTools), workspace };
 		} catch (error) {
 			await client.close();
@@ -243,14 +259,14 @@ export class CodexConnectors {
 		}
 	}
 
-	private async listAppTools(client: AppServerClient, threadId: string, timeoutMs: number): Promise<RawTool[]> {
+	private async listAppTools(client: AppServerClient, threadId: string, timeoutMs: number, signal: AbortSignal): Promise<RawTool[]> {
 		const tools: RawTool[] = [];
 		let cursor: string | null = null;
 		for (let page = 0; page < MAX_PAGES; page++) {
 			const result: Page<McpServerStatus> = await client.request(
 				"mcpServerStatus/list",
 				{ threadId, limit: 100, detail: "toolsAndAuthOnly", cursor },
-				{ timeoutMs },
+				{ timeoutMs, signal },
 			);
 			for (const server of result.data) {
 				if (server.name !== APPS_SERVER) continue;
