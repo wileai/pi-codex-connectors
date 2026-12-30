@@ -18,6 +18,7 @@ jobs:
       - run: make setup
       - run: npm run check
       - run: make test-computer-use
+      - run: make test-process-cleanup
       - run: make test-web-search
       - run: npm audit --omit=dev
       - run: npm run check:package
